@@ -3,13 +3,13 @@ import math
 
 import torch
 torch.backends.cudnn.deterministic = True
-# import torch.cuda.amp as amp
-import torch.amp as amp
 import torch.nn as nn
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 
-from .attention import flash_attention
+from ..device import autocast, supports_float64
+from .attention import attention
+from .fp32_norm import FP32LayerNorm
 
 from einops import rearrange
 from .small_archs import FactorConv3d, PoseRefNetNoBNV3
@@ -19,60 +19,67 @@ __all__ = ['WanModel']
 
 
 def sinusoidal_embedding_1d(dim, position):
-    # preprocess
+    """Timestep embedding, computed in float64 on CPU (Metal has no float64)."""
     assert dim % 2 == 0
     half = dim // 2
-    position = position.type(torch.float64)
-
-    # calculation
+    pos = position.detach().cpu().to(torch.float64)
     sinusoid = torch.outer(
-        position, torch.pow(10000, -torch.arange(half).to(position).div(half)))
+        pos, torch.pow(10000, -torch.arange(half, dtype=torch.float64).div(half)))
     x = torch.cat([torch.cos(sinusoid), torch.sin(sinusoid)], dim=1)
-    return x
+    out_dtype = torch.float64 if supports_float64(position.device) else torch.float32
+    return x.to(position.device, out_dtype)
 
 
-# @amp.autocast(enabled=False)
-@amp.autocast(enabled=True, device_type="cuda", dtype=torch.bfloat16)
-def rope_params(max_seq_len, dim, theta=10000):
-    assert dim % 2 == 0
-    freqs = torch.outer(
-        torch.arange(max_seq_len),
-        1.0 / torch.pow(theta,
-                        torch.arange(0, dim, 2).to(torch.float64).div(dim)))
-    freqs = torch.polar(torch.ones_like(freqs), freqs)
-    return freqs
+def rope_params_table(head_dim, max_seq_len=1024, theta=10000):
+    """Rotary angles ``[max_seq_len, head_dim // 2]`` for the (frame, height, width) split.
+
+    Upstream stored ``torch.polar`` complex128 values; Metal supports neither complex nor
+    float64, so the port keeps the float64 angles on CPU and turns them into cos/sin tables
+    once per forward pass. The table is not a parameter, so it is always built on CPU,
+    even when the model itself is created on the meta device.
+    """
+    def angles(dim):
+        pos = torch.arange(max_seq_len, dtype=torch.float64, device="cpu")
+        inv = 1.0 / torch.pow(theta, torch.arange(0, dim, 2, dtype=torch.float64, device="cpu").div(dim))
+        return torch.outer(pos, inv)
+
+    d = head_dim
+    return torch.cat([angles(d - 4 * (d // 6)), angles(2 * (d // 6)), angles(2 * (d // 6))], dim=1)
 
 
-# @amp.autocast(enabled=False)
-@amp.autocast(enabled=True, device_type="cuda", dtype=torch.bfloat16)
-def rope_apply(x, grid_sizes, freqs):
-    n, c = x.size(2), x.size(3) // 2
+def rope_tables(freqs, grid_sizes, device):
+    """Per-sample ``(cos, sin)`` tables of shape ``[F*H*W, 1, head_dim // 2]`` on ``device``.
 
-    # split freqs
-    freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+    float64 where the device has it (the exact upstream maths), float32 on Apple GPUs.
+    Built once per forward pass instead of once per attention call.
+    """
+    dtype = torch.float64 if supports_float64(device) else torch.float32
+    c = freqs.shape[1]
+    parts = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+    tables = []
+    for f, h, w in grid_sizes.tolist():
+        ang = torch.cat([
+            parts[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+            parts[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+            parts[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+        ], dim=-1).reshape(f * h * w, 1, -1)
+        tables.append((torch.cos(ang).to(device, dtype), torch.sin(ang).to(device, dtype)))
+    return tables
 
-    # loop over samples
+
+def rope_apply(x, grid_sizes, tables):
+    """Rotate channel pairs of ``x`` ``[B, L, N, C]``: (a, b) -> (a cos - b sin, a sin + b cos).
+
+    This is the real-valued form of upstream's complex multiply. ``grid_sizes`` stays in
+    the signature for existing callers; the tables already encode it.
+    """
+    n = x.size(2)
     output = []
-    for i, (f, h, w) in enumerate(grid_sizes.tolist()):
-        seq_len = f * h * w
-
-        # precompute multipliers
-        x_i = torch.view_as_complex(x[i, :seq_len].to(torch.float64).reshape(
-            seq_len, n, -1, 2))
-        freqs_i = torch.cat([
-            freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
-            freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
-            freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
-        ],
-                            dim=-1).reshape(seq_len, 1, -1)
-
-        # apply rotary embedding
-        x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
-        x_i = torch.cat([x_i, x[i, seq_len:]])
-
-        # append to collection
-        output.append(x_i)
-    # return torch.stack(output).float()
+    for i, (cos, sin) in enumerate(tables):
+        seq_len = cos.shape[0]
+        a, b = x[i, :seq_len].to(cos.dtype).reshape(seq_len, n, -1, 2).unbind(-1)
+        rotated = torch.stack([a * cos - b * sin, a * sin + b * cos], dim=-1).flatten(2)
+        output.append(torch.cat([rotated, x[i, seq_len:].to(cos.dtype)]))
     return torch.stack(output)
 
 
@@ -105,7 +112,7 @@ class WanLayerNorm(nn.LayerNorm):
         Args:
             x(Tensor): Shape [B, L, C]
         """
-        return super().forward(x.float()).type_as(x)
+        return FP32LayerNorm.forward(self, x).type_as(x)
 
 
 class WanSelfAttention(nn.Module):
@@ -142,6 +149,7 @@ class WanSelfAttention(nn.Module):
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
         """
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
+        in_dtype = x.dtype
 
         # query, key, value function
         def qkv_fn(x):
@@ -152,15 +160,15 @@ class WanSelfAttention(nn.Module):
 
         q, k, v = qkv_fn(x)
 
-        x = flash_attention(
+        x = attention(
             q=rope_apply(q, grid_sizes, freqs),
             k=rope_apply(k, grid_sizes, freqs),
             v=v,
             k_lens=seq_lens,
             window_size=self.window_size)
 
-        # output
-        x = x.to(torch.bfloat16)
+        # output (upstream cast to bf16 here, which is the input dtype under bf16 autocast)
+        x = x.to(in_dtype)
         x = x.flatten(2)
         x = self.o(x)
         return x
@@ -183,7 +191,7 @@ class WanT2VCrossAttention(WanSelfAttention):
         v = self.v(context).view(b, -1, n, d)
 
         # compute attention
-        x = flash_attention(q, k, v, k_lens=context_lens)
+        x = attention(q, k, v, k_lens=context_lens)
 
         # output
         x = x.flatten(2)
@@ -223,9 +231,9 @@ class WanI2VCrossAttention(WanSelfAttention):
         v = self.v(context).view(b, -1, n, d)
         k_img = self.norm_k_img(self.k_img(context_img)).view(b, -1, n, d)
         v_img = self.v_img(context_img).view(b, -1, n, d)
-        img_x = flash_attention(q, k_img, v_img, k_lens=None)
+        img_x = attention(q, k_img, v_img, k_lens=None)
         # compute attention
-        x = flash_attention(q, k, v, k_lens=context_lens)
+        x = attention(q, k, v, k_lens=context_lens)
 
         # output
         x = x.flatten(2)
@@ -300,8 +308,7 @@ class WanAttentionBlock(nn.Module):
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
         """
         # assert e.dtype == torch.float32
-        # with amp.autocast(dtype=torch.float32):
-        with amp.autocast(dtype=torch.bfloat16, device_type="cuda"):
+        with autocast(x.device, torch.bfloat16):
             e = (self.modulation + e).chunk(6, dim=1)
         # assert e[0].dtype == torch.float32
 
@@ -309,16 +316,14 @@ class WanAttentionBlock(nn.Module):
         y = self.self_attn(
             self.norm1(x) * (1 + e[1]) + e[0], seq_lens, grid_sizes,
             freqs)
-        # with amp.autocast(dtype=x.dtype):
-        with amp.autocast(dtype=torch.bfloat16, device_type="cuda"):
+        with autocast(x.device, torch.bfloat16):
             x = x + y * e[2]
 
         # cross-attention & ffn function
         def cross_attn_ffn(x, context, context_lens, e):
             x = x + self.cross_attn(self.norm3(x), context, context_lens)
             y = self.ffn(self.norm2(x) * (1 + e[4]) + e[3])
-            # with amp.autocast(dtype=x.dtype):
-            with amp.autocast(dtype=torch.bfloat16, device_type="cuda"):
+            with autocast(x.device, torch.bfloat16):
                 x = x + y * e[5]
             return x
 
@@ -350,7 +355,6 @@ class Head(nn.Module):
             e(Tensor): Shape [B, C]
         """
         # assert e.dtype == torch.float32
-        # with amp.autocast(dtype=torch.float32):
         e = (self.modulation + e.unsqueeze(1)).chunk(2, dim=1)
         x = (self.head(self.norm(x) * (1 + e[1]) + e[0]))
         return x
@@ -362,9 +366,9 @@ class MLPProj(torch.nn.Module):
         super().__init__()
 
         self.proj = torch.nn.Sequential(
-            torch.nn.LayerNorm(in_dim), torch.nn.Linear(in_dim, in_dim),
+            FP32LayerNorm(in_dim), torch.nn.Linear(in_dim, in_dim),
             torch.nn.GELU(), torch.nn.Linear(in_dim, out_dim),
-            torch.nn.LayerNorm(out_dim))
+            FP32LayerNorm(out_dim))
 
     def forward(self, image_embeds):
         clip_extra_context_tokens = self.proj(image_embeds)
@@ -504,12 +508,7 @@ class WanModel(ModelMixin, ConfigMixin):
         # buffers (don't use register_buffer otherwise dtype will be changed in to())
         assert (dim % num_heads) == 0 and (dim // num_heads) % 2 == 0
         d = dim // num_heads
-        self.freqs = torch.cat([
-            rope_params(1024, d - 4 * (d // 6)),
-            rope_params(1024, 2 * (d // 6)),
-            rope_params(1024, 2 * (d // 6))
-        ],
-                               dim=1)
+        self.freqs = rope_params_table(d)
 
         if model_type == 'i2v':
             self.img_emb = MLPProj(1280, dim)
@@ -555,8 +554,6 @@ class WanModel(ModelMixin, ConfigMixin):
             assert clip_fea_x is not None and y is not None
         # params
         device = self.patch_embedding.weight.device
-        if self.freqs.device != device:
-            self.freqs = self.freqs.to(device)
 
         x_noise_clone = torch.stack(x)
 
@@ -567,7 +564,7 @@ class WanModel(ModelMixin, ConfigMixin):
         condition_temporal = [self.condition_embedding_temporal(c.unsqueeze(0)) for c in [condition]]
         
         # Spatial Structure Adaptive Extractor.
-        with amp.autocast(dtype=torch.bfloat16, device_type="cuda"):
+        with autocast(device, torch.bfloat16):
             condition = condition[None]
             bs, _, time_steps, _, _ = condition.shape
             condition_reshape = rearrange(condition, 'b c t h w -> (b t) c h w')
@@ -578,7 +575,7 @@ class WanModel(ModelMixin, ConfigMixin):
         condition_fused = condition + condition_temporal[0] + condition_spatial
 
         # Frame-wise Attention Alignment Unit.
-        with amp.autocast(dtype=torch.bfloat16, device_type="cuda"):
+        with autocast(device, torch.bfloat16):
             condition_aligned = self.condition_embedding_align(condition_fused, x_noise_clone)
 
         real_seq = x[0].shape[1]
@@ -606,7 +603,7 @@ class WanModel(ModelMixin, ConfigMixin):
         ])
 
         # time embeddings
-        with amp.autocast(dtype=torch.bfloat16, device_type="cuda"):
+        with autocast(device, torch.bfloat16):
             e = self.time_embedding(
                 sinusoidal_embedding_1d(self.freq_dim, t).to(x.dtype))
             e0 = self.time_projection(e).unflatten(1, (6, self.dim))
@@ -634,7 +631,7 @@ class WanModel(ModelMixin, ConfigMixin):
             e=e0,
             seq_lens=seq_lens,
             grid_sizes=grid_sizes,
-            freqs=self.freqs,
+            freqs=rope_tables(self.freqs, grid_sizes, device),
             context=context,
             context_lens=context_lens)
 

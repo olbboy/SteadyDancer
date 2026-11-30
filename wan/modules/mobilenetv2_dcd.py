@@ -4,6 +4,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .fp32_norm import FP32GroupNorm
+
 
 class Hsigmoid(nn.Module):
     def __init__(self, inplace=True):
@@ -48,9 +50,9 @@ class DYModule(nn.Module):
         self.hs = Hsigmoid()
         self.conv_p = nn.Conv2d(self.dim, oup, 1, 1, 0, bias=False)
         # self.bn1 = nn.BatchNorm2d(self.dim)
-        self.bn1 = nn.GroupNorm(num_groups=4, num_channels=self.dim)
+        self.bn1 = FP32GroupNorm(num_groups=4, num_channels=self.dim)
         # self.bn2 = nn.BatchNorm1d(self.dim)
-        self.bn2 = nn.GroupNorm(num_groups=4, num_channels=self.dim)
+        self.bn2 = FP32GroupNorm(num_groups=4, num_channels=self.dim)
 
     def forward(self, x):
         r = self.conv(x)

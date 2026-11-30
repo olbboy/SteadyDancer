@@ -37,6 +37,9 @@ def rope_apply(x, grid_sizes, freqs):
     freqs:      [M, C // 2].
     """
     s, n, c = x.size(1), x.size(2), x.size(3) // 2
+    # the dancer model now stores real float64 angles (Metal has no complex dtype)
+    if not freqs.is_complex():
+        freqs = torch.polar(torch.ones_like(freqs), freqs)
     # split freqs
     freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
 

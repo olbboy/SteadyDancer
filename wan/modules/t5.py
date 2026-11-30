@@ -475,7 +475,7 @@ class T5EncoderModel:
         self,
         text_len,
         dtype=torch.bfloat16,
-        device=torch.cuda.current_device(),
+        device="cpu",
         checkpoint_path=None,
         tokenizer_path=None,
         shard_fn=None,
@@ -486,14 +486,17 @@ class T5EncoderModel:
         self.checkpoint_path = checkpoint_path
         self.tokenizer_path = tokenizer_path
 
-        # init model
+        # init model: build on the meta device and adopt the checkpoint tensors directly,
+        # instead of randomly initialising 5.7B float32 parameters first (22 GB).
         model = umt5_xxl(
             encoder_only=True,
             return_tokenizer=False,
             dtype=dtype,
-            device=device).eval().requires_grad_(False)
+            device='meta').eval().requires_grad_(False)
         logging.info(f'loading {checkpoint_path}')
-        model.load_state_dict(torch.load(checkpoint_path, map_location='cpu'))
+        model.load_state_dict(
+            torch.load(checkpoint_path, map_location='cpu', mmap=True, weights_only=True), assign=True)
+        model = model.to(dtype=dtype)
         self.model = model
         if shard_fn is not None:
             self.model = shard_fn(self.model, sync_module_states=False)
