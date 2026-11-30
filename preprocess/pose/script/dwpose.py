@@ -69,9 +69,15 @@ def draw_pose(pose, H, W, draw_face):
 
 class DWposeDetector:
     def __init__(self, det_config=None, det_ckpt=None, pose_config=None, pose_ckpt=None, device="cpu", keypoints_only=False):
-        from pose.script.wholebody import Wholebody
+        from pose.script.wholebody_onnx import WholebodyOnnx, choose_backend
 
-        self.pose_estimation = Wholebody(det_config, det_ckpt, pose_config, pose_ckpt, device)
+        backend, det_ckpt, pose_ckpt = choose_backend(det_ckpt, pose_ckpt)
+        if backend == "onnx":
+            self.pose_estimation = WholebodyOnnx(det_ckpt, pose_ckpt)
+        else:
+            from pose.script.wholebody import Wholebody
+            self.pose_estimation = Wholebody(det_config, det_ckpt, pose_config, pose_ckpt, device)
+        self.backend = backend
         self.keypoints_only = keypoints_only
     def to(self, device):
         self.pose_estimation.to(device)

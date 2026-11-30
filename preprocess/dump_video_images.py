@@ -1,34 +1,22 @@
+"""Dump every frame of a video as 0000.jpg, 0001.jpg, ... (OpenCV; decord has no macOS arm64 wheel)."""
 import os
 import sys
+
 import cv2
-from decord import VideoReader
-from decord import cpu
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pose.script.video_io import iter_video_frames  # noqa: E402
+
 
 def save_frames(video_path, output_folder):
-    # 创建输出文件夹
-    if not os.path.exists(output_folder):
-        os.makedirs(output_folder)
-    
-    # 初始化 VideoReader
-    vr = VideoReader(video_path, ctx=cpu(0))
-    
-    # 获取视频的总帧数
-    total_frames = len(vr)
-    
-    # 遍历每一帧并保存
-    for i in range(total_frames):
-        # 读取第 i 帧
-        frame = vr[i].asnumpy()
-        
-        # 保存帧为图片
-        frame_path = os.path.join(output_folder, f"{i:04d}.jpg")
-        # must CV2 需要的事 BGR 格式的数组
-        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)   # 显式转换
-        cv2.imwrite(frame_path, frame)
-        
-        print(f"Saved frame {i} to {frame_path}")
+    os.makedirs(output_folder, exist_ok=True)
+    n = 0
+    for n, frame in enumerate(iter_video_frames(video_path), start=1):  # BGR, as cv2.imwrite expects
+        cv2.imwrite(os.path.join(output_folder, f"{n - 1:04d}.jpg"), frame)
+    print(f"Saved {n} frames to {output_folder}")
 
-# 示例用法
-video_path = sys.argv[1]
-output_folder = sys.argv[2]
-save_frames(video_path, output_folder)
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit("usage: python dump_video_images.py VIDEO OUTPUT_FOLDER")
+    save_frames(sys.argv[1], sys.argv[2])
