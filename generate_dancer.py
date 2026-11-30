@@ -1,8 +1,10 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 import argparse
 import logging
+import math
 import os
 import sys
+import time
 import warnings
 from datetime import datetime
 
@@ -16,7 +18,6 @@ from PIL import Image
 
 import wan
 from wan.configs import MAX_AREA_CONFIGS, SIZE_CONFIGS, SUPPORTED_SIZES, WAN_CONFIGS
-from wan.utils.prompt_extend import DashScopePromptExpander, QwenPromptExpander
 from wan.utils.utils import cache_image, cache_video, str2bool
 
 
@@ -41,9 +42,101 @@ EXAMPLE_PROMPT = {
 }
 
 
+FAST_LORA_REPO = "Kijai/WanVideo_comfy"
+# last commit that touched the file; pinned so --fast always fetches the same bytes
+FAST_LORA_REVISION = "89ee5a220d9f24199fe5ad553e34a6ec6fd453d4"
+FAST_LORA_FILE = "Lightx2v/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors"
+_HF_FORM = "hf://owner/repo[@revision]/path/to/file.safetensors[:strength]"
+
+
+def _apply_fast_preset(args):
+    """--fast: LightX2V step-distillation LoRA, 4 Euler steps, no text CFG."""
+    if not args.fast:
+        return
+    if not args.lora:
+        args.lora = [f"hf://{FAST_LORA_REPO}@{FAST_LORA_REVISION}/{FAST_LORA_FILE}"]
+    if args.sample_solver is None:
+        args.sample_solver = "distill"
+    if args.sample_steps is None:
+        args.sample_steps = 4
+    if args.sample_shift is None:
+        args.sample_shift = 5.0
+    if args.sample_guide_scale is None:
+        args.sample_guide_scale = 1.0
+
+
+def _split_strength(spec):
+    """``x:0.8`` -> ("x", 0.8); a suffix that is not a number stays part of the path."""
+    head, sep, tail = spec.rpartition(":")
+    if not sep or not head or tail.startswith("//"):
+        return spec, 1.0
+    try:
+        strength = float(tail)
+    except ValueError:
+        return spec, 1.0
+    if not math.isfinite(strength):
+        raise ValueError(f"LoRA strength must be a finite number, got {tail!r} in {spec!r}")
+    return head, strength
+
+
+def _parse_hf_spec(spec):
+    """``hf://owner/repo[@rev]/path[:strength]`` -> (repo_id, revision or None, path, strength)."""
+    spec, strength = _split_strength(spec)
+    parts = spec[len("hf://"):].split("/")
+    if len(parts) < 3 or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"expected {_HF_FORM}, got {spec!r}")
+    owner, repo = parts[0], parts[1]
+    repo, _, revision = repo.partition("@")
+    if not repo or (_ and not revision):
+        raise ValueError(f"expected {_HF_FORM}, got {spec!r}")
+    return f"{owner}/{repo}", revision or None, "/".join(parts[2:]), strength
+
+
+def _resolve_lora(spec):
+    """``path[:strength]`` or ``hf://owner/repo[@rev]/file[:strength]`` -> (local path, strength)."""
+    if spec.startswith("hf://"):
+        repo, revision, filename, strength = _parse_hf_spec(spec)
+        from huggingface_hub import hf_hub_download
+        logging.info(f"Fetching LoRA {filename} from {repo}"
+                     f"{'@' + revision[:10] if revision else ''} (cached after the first run)")
+        path = hf_hub_download(repo, filename, revision=revision)
+    else:
+        path, strength = _split_strength(spec)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"LoRA not found: {path}")
+    return path, strength
+
+
+def _pick_dit_quant(choice, device):
+    if choice != "auto":
+        return None if choice == "none" else choice
+    # bf16 DiT weights are 32.8 GB; keep at least ~8 GB of GPU working set for activations.
+    if device.type == "mps" and torch.mps.recommended_max_memory() < 41 * 2**30:
+        return "int8"
+    return None
+
+
+def _resolve_fast(args, device_type, world_size):
+    """--fast / --no-fast win; otherwise fast on a single MPS process when no sampling choice was made."""
+    if args.fast is not None:
+        return args.fast
+    chose_sampling = (args.lora or args.sample_solver is not None or args.sample_steps is not None
+                      or args.sample_guide_scale is not None)
+    return device_type == "mps" and world_size == 1 and not chose_sampling
+
+
 def _validate_args(args):
     # Basic check
     assert args.ckpt_dir is not None, "Please specify the checkpoint directory."
+    from wan.device import resolve_device
+    world_size = int(os.getenv("WORLD_SIZE", 1))
+    device_type = resolve_device(args.device).type if world_size == 1 else "cuda"
+    args.fast = _resolve_fast(args, device_type, world_size)
+    _apply_fast_preset(args)
+    if args.sample_solver is None:
+        args.sample_solver = "unipc"
+    if args.sample_guide_scale is None:
+        args.sample_guide_scale = 5.0
     assert args.task in WAN_CONFIGS, f"Unsupport task: {args.task}"
     assert args.task in EXAMPLE_PROMPT, f"Unsupport task: {args.task}"
 
@@ -61,6 +154,8 @@ def _validate_args(args):
     # The default number of frames are 1 for text-to-image tasks and 81 for other tasks.
     if args.frame_num is None:
         args.frame_num = 1 if "t2i" in args.task else 81
+    if "i2v" in args.task and (args.frame_num - 1) % 4 != 0:
+        raise SystemExit(f"--frame_num must be 4n+1 (e.g. 33, 49, 81), got {args.frame_num}")
 
     # T2I frame_num check
     if "t2i" in args.task:
@@ -74,7 +169,7 @@ def _validate_args(args):
         task], f"Unsupport size {args.size} for task {args.task}, supported sizes are: {', '.join(SUPPORTED_SIZES[args.task])}"
 
 
-def _parse_args():
+def _build_parser():
     parser = argparse.ArgumentParser(
         description="Generate a image or video from a text prompt or image using Wan"
     )
@@ -108,6 +203,29 @@ def _parse_args():
         default=None,
         help="Whether to offload the model to CPU after each model forward, reducing GPU memory usage."
     )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Where to run: auto (CUDA, then Apple GPU, then CPU), cuda, mps or cpu.")
+    parser.add_argument(
+        "--dit_quant",
+        type=str,
+        default="auto",
+        choices=["auto", "none", "int8"],
+        help="Store the 14B DiT weights as int8 (half the memory, ~3%% slower). auto picks int8 on Apple GPUs with less than ~41 GB of GPU working set.")
+    parser.add_argument(
+        "--lora",
+        action="append",
+        default=[],
+        help="LoRA to merge into the DiT, as path[:strength] or hf://repo/file[:strength]. Repeatable.")
+    parser.add_argument(
+        "--fast",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="LightX2V step-distilled sampling: 4 steps, no text CFG, roughly 15-20x fewer DiT passes. "
+             "Default: on for a single Apple-silicon (MPS) process unless a sampler, step count, guide "
+             "scale or LoRA is given; off on CUDA (upstream sampler). --no-fast forces the upstream sampler.")
     parser.add_argument(
         "--ulysses_size",
         type=int,
@@ -188,9 +306,9 @@ def _parse_args():
     parser.add_argument(
         "--sample_solver",
         type=str,
-        default='unipc',
-        choices=['unipc', 'dpm++'],
-        help="The solver used to sample.")
+        default=None,
+        choices=['unipc', 'dpm++', 'distill'],
+        help="The solver used to sample (default unipc; distill is for step-distilled LoRAs).")
     parser.add_argument(
         "--sample_steps", type=int, default=None, help="The sampling steps.")
     parser.add_argument(
@@ -201,8 +319,8 @@ def _parse_args():
     parser.add_argument(
         "--sample_guide_scale",
         type=float,
-        default=5.0,
-        help="Classifier free guidance scale.")
+        default=None,
+        help="Classifier free guidance scale (default 5.0, or 1.0 with --fast).")
     parser.add_argument(
         "--condition_guide_scale",
         type=float,
@@ -219,10 +337,12 @@ def _parse_args():
         default=0.4,
         help="End cfg with cond_neg_folder.")
 
-    args = parser.parse_args()
+    return parser
 
+
+def _parse_args():
+    args = _build_parser().parse_args()
     _validate_args(args)
-
     return args
 
 
@@ -239,6 +359,7 @@ def _init_logging(rank):
 
 
 def generate(args):
+    t_job = time.perf_counter()
     rank = int(os.getenv("RANK", 0))
     world_size = int(os.getenv("WORLD_SIZE", 1))
     local_rank = int(os.getenv("LOCAL_RANK", 0))
@@ -280,6 +401,8 @@ def generate(args):
         )
 
     if args.use_prompt_extend:
+        # optional dependencies (dashscope / qwen-vl), only needed for prompt extension
+        from wan.utils.prompt_extend import DashScopePromptExpander, QwenPromptExpander
         if args.prompt_extend_method == "dashscope":
             prompt_expander = DashScopePromptExpander(
                 model_name=args.prompt_extend_model, is_vl="i2v" in args.task)
@@ -368,6 +491,10 @@ def generate(args):
         logging.info(f"Input cond_pos_folder: {args.cond_pos_folder}")
         logging.info(f"Input cond_neg_folder: {args.cond_neg_folder}")
 
+        for folder in (args.cond_pos_folder, args.cond_neg_folder):
+            missing = [i for i in range(args.frame_num) if not os.path.exists(os.path.join(folder, f"{i:04d}.jpg"))]
+            if missing:
+                raise SystemExit(f"{folder} lacks pose frame {missing[0]:04d}.jpg; it needs {args.frame_num} frames (--frame_num)")
         condition_pos_paths = [os.path.join(args.cond_pos_folder, "", f"{i:04d}.jpg") for i in range(args.frame_num)]
         condition_pos = list(
             [Image.open(f).convert("RGB").resize(img.size, Image.Resampling.BICUBIC) for f in condition_pos_paths])
@@ -409,6 +536,15 @@ def generate(args):
             logging.info(f"Extended prompt: {args.prompt}")
 
         logging.info("Creating WanI2V pipeline.")
+        from wan.device import resolve_device
+        run_device = resolve_device(args.device, index=local_rank) if world_size == 1 else None
+        if world_size > 1 and args.device not in ("auto", "cuda"):
+            logging.warning(f"--device {args.device} is ignored with {world_size} processes; "
+                            "multi-process runs use one CUDA device per rank")
+        dit_quant = _pick_dit_quant(args.dit_quant, run_device or torch.device("cuda"))
+        loras = [_resolve_lora(spec) for spec in args.lora]
+        logging.info(f"Device: {run_device or f'cuda:{local_rank}'} | DiT weights: {dit_quant or 'bf16'} | "
+                     f"solver {args.sample_solver}, {args.sample_steps} steps, cfg {args.sample_guide_scale}")
         wan_i2v = wan.WanI2VDancer(
             config=cfg,
             checkpoint_dir=args.ckpt_dir,
@@ -419,6 +555,9 @@ def generate(args):
             use_usp=(args.ulysses_size > 1 or args.ring_size > 1),
             t5_cpu=args.t5_cpu,
             st_cond_cfg=args.st_cond_cfg, end_cond_cfg=args.end_cond_cfg,
+            device=run_device,
+            dit_quantize=dit_quant,
+            loras=loras,
         )
 
         logging.info("Generating video ...")
@@ -448,6 +587,10 @@ def generate(args):
                                                                      "_")[:50]
             suffix = '.png' if "t2i" in args.task else '.mp4'
             args.save_file = f"{args.task}_{args.size.replace('*','x') if sys.platform=='win32' else args.size}_{args.ulysses_size}_{args.ring_size}_{formatted_prompt}_{formatted_time}" + suffix
+        elif "t2i" not in args.task and not args.save_file.lower().endswith((".mp4", ".mov", ".mkv")):
+            args.save_file += ".mp4"
+        if os.path.dirname(args.save_file):
+            os.makedirs(os.path.dirname(args.save_file), exist_ok=True)
 
         if "t2i" in args.task:
             logging.info(f"Saving generated image to {args.save_file}")
@@ -466,7 +609,7 @@ def generate(args):
                 nrow=1,
                 normalize=True,
                 value_range=(-1, 1))
-    logging.info("Finished.")
+    logging.info(f"Finished in {time.perf_counter() - t_job:.0f}s.")
 
 
 if __name__ == "__main__":
