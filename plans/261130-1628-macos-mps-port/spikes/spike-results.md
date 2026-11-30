@@ -92,3 +92,22 @@ Visual check: identity, clothing and background kept; hands follow the driving p
 Visual check (contact sheet of frames 0/8/16/24/32 against the driving skeleton): both follow the pose and keep
 identity. Faithful has stronger contrast and livelier expressions; its camera drifts more (higher top-band
 difference). Fast is steadier and slightly softer. No swaps in either run.
+
+## 6. Owner's own pair (fast mode, 81 frames, 2026-11-30 21:22)
+
+Reference: portrait photo 1024×1536 (white dress, meadow). Driving: 1080×1920 30 fps outfit-change clip;
+used seconds 3.07–8.3 (full-body part, first frame standing straight for alignment), resampled to 16 fps
+so motion plays at real speed. Log: `outputs/user_ootd_meadow_81f.log`.
+
+| Stage | Result |
+|---|---|
+| Pose align (83 frames) | 9.4 s |
+| DiT load (int8 + LoRA) | 69.4 s |
+| Denoising | 603 s (5 passes × 120.7 s) |
+| VAE decode | 49 s |
+| Total | 833 s (13.9 min), peak footprint 32.8 GB, 0 swaps, output 512×768 |
+
+Visual check (frames 0/12/…/80 against the aligned skeleton, plus frames around the driving clip's hard cuts):
+identity, dress and meadow kept; hands-on-hips, arms-out and swaying poses followed; the driving video's hard
+cuts come out as smooth transitions, not jumps. The long dress hides most of the leg kicks; some hands close
+into fists; the last frame has the head turned with hair flying.
