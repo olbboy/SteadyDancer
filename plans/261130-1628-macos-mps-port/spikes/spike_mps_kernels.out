@@ -1,0 +1,24 @@
+  @amp.autocast(enabled=False)
+  @amp.autocast(enabled=False)
+torch 2.15.0
+== bf16 matmul ==
+  480p (832x480) L=35880 [5120->5120]    66.1 ms   28.4 TFLOPS
+  480p (832x480) L=35880 [5120->13824]   180.3 ms   28.2 TFLOPS
+  480p (832x480) L=35880 [13824->5120]   181.6 ms   28.0 TFLOPS
+  576p (1024x576) L=52992 [5120->5120]    97.1 ms   28.6 TFLOPS
+  576p (1024x576) L=52992 [5120->13824]   256.2 ms   29.3 TFLOPS
+  576p (1024x576) L=52992 [13824->5120]   266.4 ms   28.2 TFLOPS
+== int8 expansion overhead (ffn up-projection) ==
+  bf16 176.3 ms vs int8-expanded 181.9 ms (+3%)
+== attention, 40 heads x 128, bf16 ==
+  480p (832x480) L=35880 chunk=  512MB   1833.9 ms   14.4 TFLOPS  +0.0 GiB
+  480p (832x480) L=35880 chunk= 1024MB   1528.0 ms   17.3 TFLOPS  +0.0 GiB
+  480p (832x480) L=35880 chunk= 2048MB   1311.1 ms   20.1 TFLOPS  +0.0 GiB
+  480p (832x480) L=35880 chunk= 4096MB   1352.6 ms   19.5 TFLOPS  +0.0 GiB
+  576p (1024x576) L=52992 chunk=  512MB   5481.7 ms   10.5 TFLOPS  +0.5 GiB
+  576p (1024x576) L=52992 chunk= 1024MB   3215.6 ms   17.9 TFLOPS  +0.6 GiB
+  576p (1024x576) L=52992 chunk= 2048MB   3238.5 ms   17.8 TFLOPS  +0.5 GiB
+  576p (1024x576) L=52992 chunk= 4096MB   2986.2 ms   19.3 TFLOPS  +0.5 GiB
+== MLX fused attention (reference ceiling) ==
+  480p (832x480) L=35880   1464.3 ms   18.0 TFLOPS
+  576p (1024x576) L=52992   3307.9 ms   17.4 TFLOPS

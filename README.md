@@ -272,6 +272,62 @@ torchrun --nproc_per_node=${GPUs} generate_dancer.py \
 ```
 NOTE: Multi-GPU inference may be faster and use less memory than Single-GPU inference, but [it may be different with Single-GPU results](https://github.com/Wan-Video/Wan2.1/issues/304) due to the non-deterministic nature of distributed computing, **so we recommend using Single-GPU inference for better reproducibility**.
 
+## 🍎 Running on macOS (Apple silicon)
+
+The pipeline also runs on Apple silicon through PyTorch MPS, with no CUDA, flash-attn, decord or mmcv.
+Tested on an M5 Pro with 48 GB unified memory (macOS 27, torch 2.15).
+
+What changes on a Mac, automatically:
+
+| Upstream (CUDA) | macOS |
+|---|---|
+| flash-attn | PyTorch SDPA over bounded query chunks (`STEADYDANCER_ATTN_CHUNK_MB`, default 2048) |
+| complex / float64 RoPE | the same rotation in real arithmetic (float32 on MPS) |
+| DiT loaded whole in bf16 (32.8 GB) | streamed tensor by tensor; weight-only int8 (≈17 GB) when the GPU budget is under 41 GB (`--dit_quant auto`) |
+| idle models moved to CPU | idle models deleted (CPU and GPU share one memory pool) |
+| mmdet / mmpose pose extraction | the same DWPose weights on ONNX Runtime (CoreML), chosen when mmpose is not installed |
+| decord frame reading | OpenCV |
+
+Setup:
+```bash
+uv venv sdenv --python 3.11
+uv pip install --python sdenv/bin/python -r requirements-macos.txt
+
+# DWPose as ONNX (replaces the .pth files and mmpose)
+hf download yzd-v/DWPose yolox_l.onnx dw-ll_ucoco_384.onnx --local-dir ./preprocess/pretrained_weights/dwpose
+hf download MCG-NJU/SteadyDancer-14B --local-dir ./SteadyDancer-14B
+```
+
+Pose extraction uses the commands above unchanged (with `sdenv/bin/python`).
+
+Generation. On a Mac, quick mode is the default (LightX2V step-distillation LoRA, 4 steps, no text CFG; the LoRA is fetched once from Hugging Face, pinned to a fixed revision). `--fast` below only makes that explicit:
+```bash
+input_dir=preprocess/output/video00001_img00001/example
+sdenv/bin/python generate_dancer.py --task i2v-14B --size "832*480" --frame_num 81 --fast \
+    --ckpt_dir ./SteadyDancer-14B --prompt "$(cat $input_dir/prompt.txt)" \
+    --image $input_dir/ref_image.png --cond_pos_folder $input_dir/positive/ --cond_neg_folder $input_dir/negative/ \
+    --condition_guide_scale 1.0 --end_cond_cfg 0.4 --base_seed 106060 --save_file outputs/fast.mp4
+```
+Faithful mode (upstream sampler, 40 steps with text and pose guidance): replace `--fast` with `--no-fast` (giving any sampler, step count, guide scale or LoRA also turns the automatic quick mode off). On CUDA the upstream sampler stays the default.
+
+New options in `generate_dancer.py`: `--device {auto,cuda,mps,cpu}`, `--dit_quant {auto,none,int8}`,
+`--lora path[:strength]` or `--lora hf://owner/repo[@revision]/file.safetensors[:strength]` (repeatable), `--fast` / `--no-fast`.
+`--frame_num` now accepts any 4n+1 (upstream required 81). T5 prompt embeddings are cached in
+`~/.cache/steadydancer/text-embeddings` (`STEADYDANCER_CACHE` to move it), so repeated prompts skip loading T5.
+
+Tests: `sdenv/bin/python -m pytest tests -q` (numerical equivalence with the upstream model, loader, pipeline, pose).
+
+Measured on an M5 Pro, 48 GB, bundled example `video00001_img00001`, output 528×736 at 16 fps
+(details in `plans/261130-1628-macos-mps-port/spikes/spike-results.md`):
+
+| Run | DiT passes | Wall time | Peak memory |
+|---|---|---|---|
+| `--fast`, 81 frames | 5 × 101 s | 13.7 min (12.2 min after the first run downloads the LoRA) | 33.4 GB |
+| `--fast`, 33 frames | 5 × 37 s | 5.2 min | 26.2 GB |
+| faithful (40 steps, CFG 5), 33 frames | 91 × 40 s | 62 min | 27.0 GB |
+
+Pose extraction for a 226-frame driving video takes about 25 s per branch.
+
 ## 🎥 X-Dance Benchmark
 To fill the void left by existing same-source benchmarks (such as TikTok), which fail to evaluate spatio-temporal misalignments, we propose **X-Dance**, a new benchmark that focuses on these challenges. The X-Dance benchmark is constructed from diverse image categories (male/female/cartoon, and upper-/full-body shots) and challenging driving videos (complex motions with blur and occlusion). Its curated set of pairings intentionally introduces spatial-structural inconsistencies and temporal start-gaps, allowing for a more robust evaluation of model generalization in the real world.
 You can download the X-Dance benchmark from [huggingface](https://huggingface.co/datasets/MCG-NJU/X-Dance).

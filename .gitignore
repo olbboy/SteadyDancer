@@ -38,3 +38,7 @@ Wan2.1-I2V-14B-720P/
 preprocess/pretrained_weights/*
 SteadyDancer-14B/*
 preprocess/output/*
+# macOS port
+sdenv/
+plans/reports/*.log
+outputs/

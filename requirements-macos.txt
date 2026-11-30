@@ -1,0 +1,24 @@
+# Apple silicon (MPS) environment; see "Running on macOS" in README.md for the setup commands.
+# Differences from requirements.txt:
+#   - no flash_attn (CUDA only); attention runs on torch SDPA in bounded query chunks
+#   - no decord / mmcv / mmdet / mmpose (no macOS arm64 builds); pose runs on ONNX Runtime
+#   - dashscope is only needed for --use_prompt_extend with the DashScope API
+torch>=2.6
+torchvision>=0.21
+opencv-python-headless>=4.9
+diffusers>=0.31.0
+transformers>=4.49.0
+tokenizers>=0.20.3
+accelerate>=1.1.1
+safetensors>=0.4
+huggingface_hub>=0.26
+tqdm
+imageio
+imageio-ffmpeg
+easydict
+ftfy
+numpy>=1.23.5
+onnxruntime>=1.18
+moviepy>=1.0.3
+matplotlib            # used by preprocess/pose/script/util.py to colour hand bones
+pytest>=8
